@@ -40,6 +40,9 @@ export const Route = createFileRoute("/auth")({
     meta: [
       { title: "Connexion — tvtrackd" },
       { name: "description", content: "Connectez-vous ou créez un compte tvtrackd." },
+      // Page sans valeur SEO ; `/auth?redirect=…` génère une URL unique par page
+      // source et a attiré 150 k requêtes de crawlers.
+      { name: "robots", content: "noindex, nofollow" },
     ],
   }),
   component: AuthPage,

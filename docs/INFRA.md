@@ -130,6 +130,54 @@ Aucune route de l'app ne correspond (pas de chemin commençant par `/.`, pas de 
 WordPress) : sans effet sur le SEO ni sur le trafic réel. Les requêtes bloquées ne consomment pas
 le quota du Worker. Ne pas créer cette règle au niveau du compte (WAF « Account-level », payant).
 
+### Cache Worker des pages publiques (quota edge functions Supabase)
+
+Le plan gratuit Supabase plafonne à 500 000 invocations d'edge functions/mois (au-delà, tout le
+projet est restreint, Auth comprise). Le SSR d'une fiche appelle 3 edge functions (`get-show-details`,
+`show-credits`, `similar-media`) : les bots qui crawlent le sitemap consommaient l'essentiel du quota.
+
+`src/server.ts` met donc en cache (Cache API Workers, `caches.default`) le HTML SSR des pages
+publiques pour les visiteurs anonymes. Politique dans `src/lib/edge-cache.ts` (testée) :
+
+| Chemin | Fraîcheur | Puis stale-while-revalidate |
+| --- | --- | --- |
+| `/show/{tv,movie}/:id`, `/person/:id` | 6 h | 24 h |
+| `/calendar` | 30 min | 2 h |
+| `/`, `/alternative-tv-time`, `/legal/*` | 1 h | 6 h |
+
+- Jamais mis en cache : requêtes non-GET, avec `Cookie` ou `Authorization`, `/auth`, `/library`,
+  `/profile`, `/import*`, `/admin`, `/search`, sitemap, et toute réponse autre que 200 HTML (ou avec
+  `Set-Cookie` / `no-store` / `private`).
+- Pourquoi c'est sûr : la session Supabase est dans `localStorage` (jamais dans un cookie) et le HTML
+  SSR ne dépend pas de l'utilisateur ; les données personnelles se chargent côté client.
+- Clé de cache = URL normalisée (sans paramètres `utm_*`, `fbclid`, `gclid`…) préfixée par l'id de
+  version du Worker (binding `version_metadata` → `CF_VERSION_METADATA`) : **chaque
+  `bun run deploy` invalide tout le cache** (nécessaire pour ne pas servir du HTML pointant vers
+  d'anciens chunks JS). C'est aussi la façon de purger : redéployer, ou « Purge Everything » dans
+  Cloudflare. Pour une URL précise : Caching → Configuration → Purge → Custom purge.
+- Debug : en-tête de réponse `x-edge-cache: HIT | STALE | MISS`. Le cache est sans effet sur
+  `*.workers.dev` (Cache API non supportée hors domaine personnalisé) : tester sur `tvtrackd.com`.
+- Limite : un visiteur qui envoie un cookie (ex. cookie tiers posé sur le domaine) contourne le
+  cache ; c'est volontaire (sécurité d'abord), les bots n'en envoient pas.
+
+### Recommandations Cloudflare / Supabase (réglages dashboard, non versionnés)
+
+- **AI Crawl Control** : sur la période relevée, 213 k requêtes de crawlers IA (+112 %), dont 196 k
+  bloquées (160,9 k en 403, surtout `Meta-ExternalAgent`, déjà bloqué). Chemin le plus visé :
+  `/auth` (151 k), via les liens `/auth?redirect=<chemin>` (une URL unique par page) — d'où
+  `Disallow: /auth` dans `robots.txt` et `noindex, nofollow` sur la route. À bloquer en plus si ce
+  n'est pas déjà fait : GPTBot, ClaudeBot, Amazonbot, PetalBot, SemrushBot, AhrefsBot.
+- **Applebot** (17,3 k requêtes autorisées, +28 %) : le principal crawler encore autorisé. Le laisser
+  autorisé garde la visibilité Siri/Spotlight/Safari ; le bloquer supprime ce trafic. **Décision à
+  prendre** (le cache Worker rend son coût en invocations négligeable pour les fiches).
+- **Rate limiting** : une règle gratuite sur `/show/*` (ex. 60 req/min/IP, action Block ou Managed
+  Challenge pour les non-bots vérifiés).
+- **Supabase** : activer l'alerte d'usage (80 % du quota) ; le plan Pro lève la limite (2 M
+  d'invocations) si besoin.
+- `robots.txt` (`public/robots.txt`) : `Crawl-delay: 10` (ignoré par Google) et `Disallow` sur
+  `/auth`, `/library`, `/profile`, `/import`, `/import-run`, `/admin`. Ne jamais y bloquer `/show`,
+  `/person`, `/calendar` ni le sitemap.
+
 ## Points de vigilance
 
 - **Build sans `.env` = site cassé en prod.** Sans les `VITE_*`, le SSR répond 200 mais le client
