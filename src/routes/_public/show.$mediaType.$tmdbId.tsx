@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, notFound } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -69,20 +69,19 @@ import { ShareWatchDialog } from "@/components/share-watch-dialog";
 import { SITE_URL, showShareUrl } from "@/lib/app-config";
 import {
   fetchShowDetails,
+  readShowForSsr,
   showDetailsQueryKey,
   type EpisodeRow,
   type ShowDetails,
   type ShowRow,
 } from "@/lib/show-details";
-import { fetchShowCredits, type CastMember } from "@/hooks/use-show-credits";
-import { fetchSimilarMedia } from "@/hooks/use-similar-media";
-import type { TrendingItem } from "@/components/home/discovery-grid";
-import { retry } from "@/lib/retry";
+import { retry, isRetryableError } from "@/lib/retry";
 
-type ShowRouteLoaderData = ShowDetails & {
-  /** Best-effort (Promise.allSettled) — [] si l'appel échoue, jamais bloquant. */
-  cast: CastMember[];
-  similar: TrendingItem[];
+type ShowRouteLoaderData = {
+  /** `null` : titre pas encore en cache côté SSR, chargé par le navigateur (cf. `readShowForSsr`). */
+  details: ShowDetails | null;
+  /** `false` si `details` vient d'un cache périmé : le client le rafraîchit au montage. */
+  fresh: boolean;
 };
 
 // Coupe proprement une description TMDb à une longueur raisonnable pour une
@@ -94,44 +93,38 @@ function truncateForMeta(text: string, max = 155): string {
   return `${cut.slice(0, lastSpace > 0 ? lastSpace : max)}…`;
 }
 
-function settledOrEmpty<T>(result: PromiseSettledResult<T[]>, label: string): T[] {
-  if (result.status === "fulfilled") return result.value;
-  // Best-effort : casting/similaires ne doivent jamais faire échouer le SSR
-  // de toute la fiche — un log suffit, le client réessaiera via useQuery.
-  console.error(`[show loader] ${label} failed (best-effort, ignored)`, result.reason);
-  return [];
-}
-
 export const Route = createFileRoute("/_public/show/$mediaType/$tmdbId")({
   component: ShowDetail,
   loader: async ({ params }): Promise<ShowRouteLoaderData> => {
     const tmdbId = Number(params.tmdbId);
     const mediaType = params.mediaType;
-    const [detailsResult, castResult, similarResult] = await Promise.allSettled([
-      // `get-show-details` est la seule requête critique (titre/synopsis/
-      // saisons/épisodes alimentent `head()` et le corps de la page) — un
-      // `loader` ne bénéficiant pas du retry par défaut de react-query
-      // (contrairement au `useQuery` équivalent avant le passage en SSR),
-      // `retry` restaure ce filet pour une erreur TMDb transitoire (QA P0-1,
-      // majeur #3). Casting/similaires restent sans retry : best-effort pur,
-      // un échec (transitoire ou non) doit juste rendre un tableau vide, pas
-      // consommer du temps supplémentaire à bloquer le SSR.
-      retry(() => fetchShowDetails(tmdbId, mediaType)),
-      fetchShowCredits(tmdbId, mediaType),
-      fetchSimilarMedia(tmdbId, mediaType),
-    ]);
-    // Un échec ici (même après retry) doit remonter à
-    // `errorComponent`/`notFoundComponent`, pas être avalé silencieusement.
-    if (detailsResult.status === "rejected") throw detailsResult.reason;
-    return {
-      ...detailsResult.value,
-      cast: settledOrEmpty(castResult, "show-credits"),
-      similar: settledOrEmpty(similarResult, "similar-media"),
-    };
+    if ((mediaType !== "tv" && mediaType !== "movie") || !Number.isInteger(tmdbId) || tmdbId <= 0) {
+      throw notFound();
+    }
+    // SSR : lecture du cache en base UNIQUEMENT, jamais d'edge function — un
+    // crawler ne peut ainsi ni consommer le quota d'invocations ni remplir la
+    // base / le sitemap en visitant des fiches jamais vues (boucle de crawl
+    // auto-alimentée via les liens casting/similaires).
+    if (typeof window === "undefined") return readShowForSsr(tmdbId, mediaType);
+    // Navigation côté client (humain avec JS) : cache en base, puis edge
+    // function si besoin, avec au plus 1 retry et aucun rejeu sur 4xx/429.
+    const details = await retry(
+      () => fetchShowDetails(tmdbId, mediaType),
+      1,
+      300,
+      isRetryableError,
+    );
+    return { details, fresh: true };
   },
+  // Les loaders réutilisés 10 min : une navigation retour ne rejoue pas la lecture.
+  staleTime: 10 * 60 * 1000,
+  headers: ({ loaderData }): Record<string, string> =>
+    // Page « squelette » (titre inconnu côté serveur) : ne jamais la figer dans
+    // le cache Worker (cf. `isResponseCacheable`, qui refuse `no-store`).
+    loaderData && !loaderData.details ? { "Cache-Control": "no-store" } : {},
   head: ({ params, loaderData }) => {
     const kind = params.mediaType === "movie" ? "Film" : "Série";
-    const show = loaderData?.show;
+    const show = loaderData?.details?.show;
     const canonicalUrl = `${SITE_URL}/show/${params.mediaType}/${params.tmdbId}`;
 
     // Filet de sécurité : si le loader n'a exceptionnellement pas encore de
@@ -142,6 +135,8 @@ export const Route = createFileRoute("/_public/show/$mediaType/$tmdbId")({
       return {
         meta: [
           { title: `${kind} sur ${APP_NAME} — fiche détaillée` },
+          // Titre pas encore en cache : page minimale, à ne pas indexer.
+          { name: "robots", content: "noindex" },
           {
             name: "description",
             content: `Fiche ${kind.toLowerCase()} sur ${APP_NAME} : synopsis, saisons, épisodes, plateformes de diffusion et suivi personnel de votre visionnage.`,
@@ -291,20 +286,20 @@ function ShowDetail() {
   // source de vérité sur la fraîcheur réelle).
   const loaderData = Route.useLoaderData();
   const detailsKey = showDetailsQueryKey(mediaType, tmdbId);
-  // Objet dédié (pas `loaderData` tel quel, qui porte aussi `cast`/`similar`)
-  // pour que `initialData` corresponde exactement au type `ShowDetails`
-  // renvoyé par `queryFn` — sinon l'inférence de `TData` de `useQuery` se
-  // dégrade et fait perdre le typage de `data` plus bas dans ce composant.
-  const detailsInitialData: ShowDetails = {
-    show: loaderData.show,
-    seasons: loaderData.seasons,
-    episodes: loaderData.episodes,
-  };
   const { data, isLoading, error } = useQuery({
     queryKey: detailsKey,
     queryFn: () => fetchShowDetails(Number(tmdbId), mediaType),
-    initialData: detailsInitialData,
-    staleTime: 60 * 1000,
+    // Sans `details` (titre inconnu côté SSR) : pas d'initialData, c'est ce
+    // fetch client qui peuple le cache. `initialDataUpdatedAt: 0` force un
+    // rafraîchissement immédiat quand le cache lu côté serveur était périmé.
+    ...(loaderData.details
+      ? {
+          initialData: loaderData.details,
+          ...(loaderData.fresh ? {} : { initialDataUpdatedAt: 0 }),
+        }
+      : {}),
+    staleTime: 10 * 60 * 1000,
+    retry: (count, err) => count < 1 && isRetryableError(err),
   });
 
   const show = data?.show;
@@ -638,7 +633,6 @@ function ShowDetail() {
           .sort((a, b) => (a.air_date! < b.air_date! ? -1 : 1))
       : [];
 
-
   const firstUnwatched =
     mediaType === "tv"
       ? episodes.find(
@@ -697,7 +691,6 @@ function ShowDetail() {
         </div>
       )}
 
-
       {mediaType !== "tv" && userShow && (
         <div className="mx-5 mt-4">
           <MovieStatusPicker
@@ -741,278 +734,281 @@ function ShowDetail() {
 
       <WhereToWatch showTitle={show.title} watchProviders={show.watch_providers} />
 
-      {mediaType === "tv" && (() => {
-        const showEligible = episodes.filter((e) => !(e.air_date && e.air_date > today));
-        const showEligibleWatched = showEligible.filter(
-          (e) => (watched?.[e.id]?.count ?? 0) > 0,
-        ).length;
-        const showState: boolean | "indeterminate" =
-          showEligible.length === 0 || showEligibleWatched === 0
-            ? false
-            : showEligibleWatched === showEligible.length
-              ? true
-              : "indeterminate";
-        const showAnyLocked = episodes.some((e) => lockedEpisodes.has(e.id));
-        const showToggleDisabled =
-          showAnyLocked || (showEligible.length === 0 && totalWatchedEpisodes === 0);
+      {mediaType === "tv" &&
+        (() => {
+          const showEligible = episodes.filter((e) => !(e.air_date && e.air_date > today));
+          const showEligibleWatched = showEligible.filter(
+            (e) => (watched?.[e.id]?.count ?? 0) > 0,
+          ).length;
+          const showState: boolean | "indeterminate" =
+            showEligible.length === 0 || showEligibleWatched === 0
+              ? false
+              : showEligibleWatched === showEligible.length
+                ? true
+                : "indeterminate";
+          const showAnyLocked = episodes.some((e) => lockedEpisodes.has(e.id));
+          const showToggleDisabled =
+            showAnyLocked || (showEligible.length === 0 && totalWatchedEpisodes === 0);
 
-        const markShowWatched = () =>
-          requireAuth(
-            () => {
-              if (showAnyLocked) return;
-              const ids = showEligible
-                .filter((e) => (watched?.[e.id]?.count ?? 0) === 0)
-                .map((e) => e.id);
-              if (!ids.length) return;
-              setLockedEpisodes((prev) => {
-                const next = new Set(prev);
-                ids.forEach((id) => next.add(id));
-                return next;
-              });
-              toggleSeason.mutate({ action: "mark", episodeIds: ids });
-            },
-            { reason: "marquer cette série" },
-          );
-
-        const unmarkShowWatched = () =>
-          requireAuth(
-            () => {
-              if (showAnyLocked) return;
-              const ids = episodes
-                .filter((e) => (watched?.[e.id]?.count ?? 0) > 0)
-                .map((e) => e.id);
-              if (!ids.length) return;
-              setLockedEpisodes((prev) => {
-                const next = new Set(prev);
-                ids.forEach((id) => next.add(id));
-                return next;
-              });
-              toggleSeason.mutate({ action: "unmark", episodeIds: ids });
-            },
-            { reason: "démarquer cette série" },
-          );
-
-        return (
-        <div className="mt-6 px-5 pb-24">
-          <p className="font-counter text-[10px] uppercase tracking-[0.24em] text-muted-foreground">
-            Saisons
-          </p>
-          <ShowToggle
-            state={showState}
-            disabled={showToggleDisabled}
-            onMark={markShowWatched}
-            onUnmark={unmarkShowWatched}
-          />
-          <Accordion
-            type="multiple"
-            value={openSeasons}
-            onValueChange={setOpenSeasons}
-            className="mt-3"
-          >
-            {seasons.map((s) => {
-              const eps = episodes.filter((e) => e.season_number === s.season_number);
-              const watchedCount = eps.filter((e) => (watched?.[e.id]?.count ?? 0) > 0).length;
-              const last = eps[eps.length - 1]?.episode_number ?? 0;
-              const seasonPct = eps.length ? Math.min(100, (watchedCount / eps.length) * 100) : 0;
-              // Lisibilité de l'état accordéon fermé : "vue" seulement si
-              // TOUS les épisodes de la saison sont marqués vus (même total
-              // que la mini-barre, `eps.length` — pas `eligibleEpisodes`
-              // ci-dessous). Une saison encore en diffusion n'atteint donc
-              // jamais cet état tant qu'il reste des épisodes à venir non
-              // vus : elle affiche le compteur (ex. 08/10), pas le check —
-              // c'est le comportement voulu.
-              const isSeasonDone = eps.length > 0 && watchedCount === eps.length;
-
-              // Épisodes "éligibles" au marquage groupé : ceux déjà diffusés.
-              // Les épisodes sans air_date connue ne sont pas considérés comme
-              // futurs (on ne les bloque pas faute de donnée), seuls ceux avec
-              // une air_date strictement postérieure à aujourd'hui le sont.
-              const eligibleEpisodes = eps.filter((e) => !(e.air_date && e.air_date > today));
-              const eligibleWatchedCount = eligibleEpisodes.filter(
-                (e) => (watched?.[e.id]?.count ?? 0) > 0,
-              ).length;
-              const seasonState: boolean | "indeterminate" =
-                eligibleEpisodes.length === 0 || eligibleWatchedCount === 0
-                  ? false
-                  : eligibleWatchedCount === eligibleEpisodes.length
-                    ? true
-                    : "indeterminate";
-              const seasonLocked = eps.some((e) => lockedEpisodes.has(e.id));
-              const seasonToggleDisabled =
-                seasonLocked || (eligibleEpisodes.length === 0 && watchedCount === 0);
-
-              const lockEpisodes = (ids: number[]) =>
+          const markShowWatched = () =>
+            requireAuth(
+              () => {
+                if (showAnyLocked) return;
+                const ids = showEligible
+                  .filter((e) => (watched?.[e.id]?.count ?? 0) === 0)
+                  .map((e) => e.id);
+                if (!ids.length) return;
                 setLockedEpisodes((prev) => {
                   const next = new Set(prev);
                   ids.forEach((id) => next.add(id));
                   return next;
                 });
+                toggleSeason.mutate({ action: "mark", episodeIds: ids });
+              },
+              { reason: "marquer cette série" },
+            );
 
-              const markSeasonWatched = () =>
-                requireAuth(
-                  () => {
-                    if (seasonLocked) return;
-                    const ids = eligibleEpisodes
-                      .filter((e) => (watched?.[e.id]?.count ?? 0) === 0)
-                      .map((e) => e.id);
-                    if (!ids.length) return;
-                    lockEpisodes(ids);
-                    toggleSeason.mutate({ action: "mark", episodeIds: ids });
-                  },
-                  { reason: "marquer cette saison" },
-                );
+          const unmarkShowWatched = () =>
+            requireAuth(
+              () => {
+                if (showAnyLocked) return;
+                const ids = episodes
+                  .filter((e) => (watched?.[e.id]?.count ?? 0) > 0)
+                  .map((e) => e.id);
+                if (!ids.length) return;
+                setLockedEpisodes((prev) => {
+                  const next = new Set(prev);
+                  ids.forEach((id) => next.add(id));
+                  return next;
+                });
+                toggleSeason.mutate({ action: "unmark", episodeIds: ids });
+              },
+              { reason: "démarquer cette série" },
+            );
 
-              const unmarkSeasonWatched = () =>
-                requireAuth(
-                  () => {
-                    if (seasonLocked) return;
-                    const ids = eps
-                      .filter((e) => (watched?.[e.id]?.count ?? 0) > 0)
-                      .map((e) => e.id);
-                    if (!ids.length) return;
-                    lockEpisodes(ids);
-                    toggleSeason.mutate({ action: "unmark", episodeIds: ids });
-                  },
-                  { reason: "démarquer cette saison" },
-                );
+          return (
+            <div className="mt-6 px-5 pb-24">
+              <p className="font-counter text-[10px] uppercase tracking-[0.24em] text-muted-foreground">
+                Saisons
+              </p>
+              <ShowToggle
+                state={showState}
+                disabled={showToggleDisabled}
+                onMark={markShowWatched}
+                onUnmark={unmarkShowWatched}
+              />
+              <Accordion
+                type="multiple"
+                value={openSeasons}
+                onValueChange={setOpenSeasons}
+                className="mt-3"
+              >
+                {seasons.map((s) => {
+                  const eps = episodes.filter((e) => e.season_number === s.season_number);
+                  const watchedCount = eps.filter((e) => (watched?.[e.id]?.count ?? 0) > 0).length;
+                  const last = eps[eps.length - 1]?.episode_number ?? 0;
+                  const seasonPct = eps.length
+                    ? Math.min(100, (watchedCount / eps.length) * 100)
+                    : 0;
+                  // Lisibilité de l'état accordéon fermé : "vue" seulement si
+                  // TOUS les épisodes de la saison sont marqués vus (même total
+                  // que la mini-barre, `eps.length` — pas `eligibleEpisodes`
+                  // ci-dessous). Une saison encore en diffusion n'atteint donc
+                  // jamais cet état tant qu'il reste des épisodes à venir non
+                  // vus : elle affiche le compteur (ex. 08/10), pas le check —
+                  // c'est le comportement voulu.
+                  const isSeasonDone = eps.length > 0 && watchedCount === eps.length;
 
-              return (
-                <AccordionItem
-                  key={s.id}
-                  value={String(s.season_number)}
-                  id={`season-${s.season_number}`}
-                  className="scroll-mt-6 border-b border-white/[0.06] last:border-b-0"
-                >
-                  <AccordionTrigger
-                    id={`season-trigger-${s.season_number}`}
-                    className="py-4 hover:no-underline"
-                  >
-                    <span className="flex flex-1 items-center justify-between gap-3">
-                      <span className="font-display text-base text-foreground">
-                        Saison {s.season_number}
-                      </span>
-                      {/* État lisible accordéon fermé : terminée (check +
+                  // Épisodes "éligibles" au marquage groupé : ceux déjà diffusés.
+                  // Les épisodes sans air_date connue ne sont pas considérés comme
+                  // futurs (on ne les bloque pas faute de donnée), seuls ceux avec
+                  // une air_date strictement postérieure à aujourd'hui le sont.
+                  const eligibleEpisodes = eps.filter((e) => !(e.air_date && e.air_date > today));
+                  const eligibleWatchedCount = eligibleEpisodes.filter(
+                    (e) => (watched?.[e.id]?.count ?? 0) > 0,
+                  ).length;
+                  const seasonState: boolean | "indeterminate" =
+                    eligibleEpisodes.length === 0 || eligibleWatchedCount === 0
+                      ? false
+                      : eligibleWatchedCount === eligibleEpisodes.length
+                        ? true
+                        : "indeterminate";
+                  const seasonLocked = eps.some((e) => lockedEpisodes.has(e.id));
+                  const seasonToggleDisabled =
+                    seasonLocked || (eligibleEpisodes.length === 0 && watchedCount === 0);
+
+                  const lockEpisodes = (ids: number[]) =>
+                    setLockedEpisodes((prev) => {
+                      const next = new Set(prev);
+                      ids.forEach((id) => next.add(id));
+                      return next;
+                    });
+
+                  const markSeasonWatched = () =>
+                    requireAuth(
+                      () => {
+                        if (seasonLocked) return;
+                        const ids = eligibleEpisodes
+                          .filter((e) => (watched?.[e.id]?.count ?? 0) === 0)
+                          .map((e) => e.id);
+                        if (!ids.length) return;
+                        lockEpisodes(ids);
+                        toggleSeason.mutate({ action: "mark", episodeIds: ids });
+                      },
+                      { reason: "marquer cette saison" },
+                    );
+
+                  const unmarkSeasonWatched = () =>
+                    requireAuth(
+                      () => {
+                        if (seasonLocked) return;
+                        const ids = eps
+                          .filter((e) => (watched?.[e.id]?.count ?? 0) > 0)
+                          .map((e) => e.id);
+                        if (!ids.length) return;
+                        lockEpisodes(ids);
+                        toggleSeason.mutate({ action: "unmark", episodeIds: ids });
+                      },
+                      { reason: "démarquer cette saison" },
+                    );
+
+                  return (
+                    <AccordionItem
+                      key={s.id}
+                      value={String(s.season_number)}
+                      id={`season-${s.season_number}`}
+                      className="scroll-mt-6 border-b border-white/[0.06] last:border-b-0"
+                    >
+                      <AccordionTrigger
+                        id={`season-trigger-${s.season_number}`}
+                        className="py-4 hover:no-underline"
+                      >
+                        <span className="flex flex-1 items-center justify-between gap-3">
+                          <span className="font-display text-base text-foreground">
+                            Saison {s.season_number}
+                          </span>
+                          {/* État lisible accordéon fermé : terminée (check +
                           "Vue", pas de barre) / en cours (compteur cyan +
                           barre) / pas commencée (compteur muted + barre
                           vide) — cf. décision produit, mêmes données que la
                           mini-barre (watchedCount/eps.length). */}
-                      {isSeasonDone ? (
-                        <span className="flex shrink-0 items-center gap-1 whitespace-nowrap font-counter text-[10px] uppercase tracking-[0.14em] text-cyan-accent">
-                          <Check className="h-[15px] w-[15px]" aria-hidden="true" />
-                          Vue
-                        </span>
-                      ) : (
-                        <span className="flex shrink-0 items-center gap-2 whitespace-nowrap">
-                          <span className="font-counter text-[12.5px] tabular-nums">
-                            <span
-                              className={
-                                watchedCount > 0 ? "text-cyan-accent" : "text-muted-foreground"
-                              }
-                            >
-                              {pad(watchedCount)}
+                          {isSeasonDone ? (
+                            <span className="flex shrink-0 items-center gap-1 whitespace-nowrap font-counter text-[10px] uppercase tracking-[0.14em] text-cyan-accent">
+                              <Check className="h-[15px] w-[15px]" aria-hidden="true" />
+                              Vue
                             </span>
-                            <span className="text-muted-foreground">/{pad(eps.length)}</span>
-                          </span>
-                          <span className="h-[3px] w-11 shrink-0 overflow-hidden rounded-full bg-white/[0.09]">
-                            <span
-                              className="block h-full rounded-full bg-cyan-accent"
-                              style={{ width: `${seasonPct}%` }}
-                            />
-                          </span>
+                          ) : (
+                            <span className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                              <span className="font-counter text-[12.5px] tabular-nums">
+                                <span
+                                  className={
+                                    watchedCount > 0 ? "text-cyan-accent" : "text-muted-foreground"
+                                  }
+                                >
+                                  {pad(watchedCount)}
+                                </span>
+                                <span className="text-muted-foreground">/{pad(eps.length)}</span>
+                              </span>
+                              <span className="h-[3px] w-11 shrink-0 overflow-hidden rounded-full bg-white/[0.09]">
+                                <span
+                                  className="block h-full rounded-full bg-cyan-accent"
+                                  style={{ width: `${seasonPct}%` }}
+                                />
+                              </span>
+                            </span>
+                          )}
                         </span>
-                      )}
-                    </span>
-                  </AccordionTrigger>
-                  <AccordionContent>
-                    <div className="flex items-center gap-2">
-                      <div className="min-w-0 flex-1">
-                        <VhsCounter
-                          seasonNumber={s.season_number}
-                          lastEpisode={last}
-                          watched={watchedCount}
-                          total={eps.length}
-                        />
-                      </div>
-                      {/* Partage de fin de saison : seulement quand tous les
+                      </AccordionTrigger>
+                      <AccordionContent>
+                        <div className="flex items-center gap-2">
+                          <div className="min-w-0 flex-1">
+                            <VhsCounter
+                              seasonNumber={s.season_number}
+                              lastEpisode={last}
+                              watched={watchedCount}
+                              total={eps.length}
+                            />
+                          </div>
+                          {/* Partage de fin de saison : seulement quand tous les
                           épisodes sont vus. Icône à côté du module compteur
                           (jamais par-dessus) pour ne pas masquer les chiffres. */}
-                      {isSeasonDone && (
-                        <ShareWatchDialog
-                          triggerVariant="icon"
-                          triggerLabel={`Partager la saison ${s.season_number}`}
-                          {...seasonShareProps(s.season_number)}
+                          {isSeasonDone && (
+                            <ShareWatchDialog
+                              triggerVariant="icon"
+                              triggerLabel={`Partager la saison ${s.season_number}`}
+                              {...seasonShareProps(s.season_number)}
+                            />
+                          )}
+                        </div>
+                        <SeasonToggle
+                          seasonNumber={s.season_number}
+                          state={seasonState}
+                          disabled={seasonToggleDisabled}
+                          onMark={markSeasonWatched}
+                          onUnmark={unmarkSeasonWatched}
                         />
-                      )}
-                    </div>
-                    <SeasonToggle
-                      seasonNumber={s.season_number}
-                      state={seasonState}
-                      disabled={seasonToggleDisabled}
-                      onMark={markSeasonWatched}
-                      onUnmark={unmarkSeasonWatched}
-                    />
-                    <ul className="mt-3.5 flex flex-col">
-                      {eps.map((e) => {
-                        const count = watched?.[e.id]?.count ?? 0;
-                        const isWatched = count > 0;
-                        const isLocked = lockedEpisodes.has(e.id);
-                        const lockEpisode = () =>
-                          setLockedEpisodes((prev) => new Set(prev).add(e.id));
-                        return (
-                          <EpisodeRow
-                            key={e.id}
-                            episode={e}
-                            count={count}
-                            onToggleWatched={() =>
-                              requireAuth(
-                                () => {
-                                  if (lockedEpisodes.has(e.id)) return;
-                                  lockEpisode();
-                                  toggleWatched.mutate({ episodeId: e.id, isWatched });
-                                },
-                                {
-                                  reason: "marquer cet épisode",
-                                  intent: {
-                                    kind: "mark_watched",
-                                    tmdbId: Number(tmdbId),
-                                    mediaType: mediaType as "tv" | "movie",
-                                    seasonNumber: e.season_number,
-                                    episodeNumber: e.episode_number,
-                                  },
-                                },
-                              )
-                            }
-                            isTogglePending={isLocked}
-                            share={
-                              isWatched ? (
-                                <ShareWatchDialog
-                                  card={{
-                                    kind: "episode",
-                                    seriesTitle: show.title,
-                                    episodeTitle: e.title,
-                                    season: e.season_number,
-                                    episode: e.episode_number,
-                                    imageUrl: e.still_path,
-                                    fallbackImageUrl: show.backdrop_path ?? show.poster_path,
-                                  }}
-                                  previewAlt={`${show.title}, saison ${e.season_number}, épisode ${e.episode_number}`}
-                                  shareUrl={showShareUrl(mediaType, tmdbId)}
-                                  caption={`Je viens de voir ${show.title} S${pad(e.season_number)}E${pad(e.episode_number)}`}
-                                />
-                              ) : null
-                            }
-                          />
-                        );
-                      })}
-                    </ul>
-                  </AccordionContent>
-                </AccordionItem>
-              );
-            })}
-          </Accordion>
-        </div>
-        );
-      })()}
+                        <ul className="mt-3.5 flex flex-col">
+                          {eps.map((e) => {
+                            const count = watched?.[e.id]?.count ?? 0;
+                            const isWatched = count > 0;
+                            const isLocked = lockedEpisodes.has(e.id);
+                            const lockEpisode = () =>
+                              setLockedEpisodes((prev) => new Set(prev).add(e.id));
+                            return (
+                              <EpisodeRow
+                                key={e.id}
+                                episode={e}
+                                count={count}
+                                onToggleWatched={() =>
+                                  requireAuth(
+                                    () => {
+                                      if (lockedEpisodes.has(e.id)) return;
+                                      lockEpisode();
+                                      toggleWatched.mutate({ episodeId: e.id, isWatched });
+                                    },
+                                    {
+                                      reason: "marquer cet épisode",
+                                      intent: {
+                                        kind: "mark_watched",
+                                        tmdbId: Number(tmdbId),
+                                        mediaType: mediaType as "tv" | "movie",
+                                        seasonNumber: e.season_number,
+                                        episodeNumber: e.episode_number,
+                                      },
+                                    },
+                                  )
+                                }
+                                isTogglePending={isLocked}
+                                share={
+                                  isWatched ? (
+                                    <ShareWatchDialog
+                                      card={{
+                                        kind: "episode",
+                                        seriesTitle: show.title,
+                                        episodeTitle: e.title,
+                                        season: e.season_number,
+                                        episode: e.episode_number,
+                                        imageUrl: e.still_path,
+                                        fallbackImageUrl: show.backdrop_path ?? show.poster_path,
+                                      }}
+                                      previewAlt={`${show.title}, saison ${e.season_number}, épisode ${e.episode_number}`}
+                                      shareUrl={showShareUrl(mediaType, tmdbId)}
+                                      caption={`Je viens de voir ${show.title} S${pad(e.season_number)}E${pad(e.episode_number)}`}
+                                    />
+                                  ) : null
+                                }
+                              />
+                            );
+                          })}
+                        </ul>
+                      </AccordionContent>
+                    </AccordionItem>
+                  );
+                })}
+              </Accordion>
+            </div>
+          );
+        })()}
 
       {shareSeason !== null && (
         <ShareWatchDialog
@@ -1023,24 +1019,27 @@ function ShowDetail() {
         />
       )}
 
-      <div className="mx-5 pb-24">
-        {/* `initialData` seulement si le loader a effectivement trouvé quelque
-            chose : un tableau vide peut aussi bien signifier "aucun casting
-            connu" que "l'appel best-effort a échoué côté serveur" — dans le
-            doute, on laisse le hook client retenter plutôt que de figer un
-            résultat vide pendant tout le staleTime (1h). */}
-        <CastRail
-          tmdbId={tmdbId}
-          mediaType={mediaType}
-          initialData={loaderData.cast.length ? loaderData.cast : undefined}
-        />
-        <SimilarRail
-          tmdbId={tmdbId}
-          mediaType={mediaType}
-          initialData={loaderData.similar.length ? loaderData.similar : undefined}
-        />
-      </div>
+      <LazyRails tmdbId={tmdbId} mediaType={mediaType} />
     </>
+  );
+}
+
+/**
+ * Casting + similaires : chargés côté client seulement quand la zone approche
+ * du viewport (les crawlers sans JS ni scroll ne déclenchent aucune edge
+ * function, et plus rien n'est appelé par le SSR).
+ */
+function LazyRails({ tmdbId, mediaType }: { tmdbId: string; mediaType: string }) {
+  const { ref, inView } = useInViewOnce<HTMLDivElement>(0.01);
+  return (
+    <div ref={ref} className="mx-5 min-h-48 pb-24">
+      {inView && (
+        <>
+          <CastRail tmdbId={tmdbId} mediaType={mediaType} />
+          <SimilarRail tmdbId={tmdbId} mediaType={mediaType} />
+        </>
+      )}
+    </div>
   );
 }
 
@@ -1172,7 +1171,9 @@ function Hero({
             {show.title}
           </h1>
           {show.tagline && (
-            <p className="mt-2 text-sm italic leading-snug text-[#cfd6e2] line-clamp-2">« {show.tagline} »</p>
+            <p className="mt-2 text-sm italic leading-snug text-[#cfd6e2] line-clamp-2">
+              « {show.tagline} »
+            </p>
           )}
           <div className="mt-3 flex flex-wrap items-center gap-3.5">
             {!!show.vote_average && (
@@ -1474,9 +1475,7 @@ function UpcomingSchedule({ episodes }: { episodes: EpisodeRow[] }) {
         {visible.map((episode, idx) => {
           const daysUntil = Math.max(
             0,
-            Math.ceil(
-              (new Date(episode.air_date!).getTime() - Date.now()) / (24 * 60 * 60 * 1000),
-            ),
+            Math.ceil((new Date(episode.air_date!).getTime() - Date.now()) / (24 * 60 * 60 * 1000)),
           );
           const countdown = formatCountdown(daysUntil);
           const isFirst = idx === 0;
@@ -1531,7 +1530,6 @@ function UpcomingSchedule({ episodes }: { episodes: EpisodeRow[] }) {
     </div>
   );
 }
-
 
 // ---------------------------------------------------------------------------
 // Épisodes : lignes dépliables (résumé), coche séparée (stopPropagation)

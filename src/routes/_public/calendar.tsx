@@ -30,6 +30,7 @@ export const Route = createFileRoute("/_public/calendar")({
   // d'erreur générique — inacceptable pour une feature annexe. `null` en cas
   // d'échec ; `PublicCalendarPanel`/`usePublicCalendar` gèrent déjà
   // `isLoading`/`isError` côté client (refetch normal, pas de blocage).
+  staleTime: 10 * 60 * 1000,
   loader: async () => {
     try {
       return await fetchPublicCalendar();

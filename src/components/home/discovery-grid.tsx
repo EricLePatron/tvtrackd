@@ -48,9 +48,7 @@ export function DiscoveryGrid({
 
   return (
     <section className={variant === "grid" ? "mt-10" : "mt-8"}>
-      <h2 className="mb-4 font-display text-xl font-bold text-foreground sm:text-2xl">
-        {title}
-      </h2>
+      <h2 className="mb-4 font-display text-xl font-bold text-foreground sm:text-2xl">{title}</h2>
 
       {showError ? (
         <p className="font-counter text-[11px] uppercase tracking-widest text-muted-foreground">
@@ -90,11 +88,11 @@ export function DiscoveryGrid({
                 key={key}
                 className={variant === "compact" ? "w-36 shrink-0 snap-start" : undefined}
               >
-
                 <div className="relative">
                   <Link
                     to="/show/$mediaType/$tmdbId"
                     params={{ mediaType: item.media_type, tmdbId: String(item.tmdb_id) }}
+                    rel="nofollow"
                     className="block"
                   >
                     <div className="aspect-[2/3] overflow-hidden rounded-lg border border-border bg-surface-elevated transition-transform duration-200 hover:scale-[1.03]">
@@ -138,7 +136,6 @@ export function DiscoveryGrid({
                 >
                   {item.title}
                 </p>
-
               </div>
             );
           })}
