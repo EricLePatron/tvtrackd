@@ -41,6 +41,7 @@ export function CastRail({
               <Link
                 to="/person/$personId"
                 params={{ personId: String(c.person_id) }}
+                rel="nofollow"
                 className="group block text-center"
               >
                 <div className="relative h-[68px] w-[68px] overflow-hidden rounded-full bg-surface-elevated ring-1 ring-white/5 transition-transform duration-300 group-hover:scale-105 group-hover:ring-white/10">

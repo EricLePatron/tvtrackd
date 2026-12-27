@@ -7,7 +7,7 @@ export function useNewReleases(enabled: boolean = true) {
   return useQuery({
     queryKey: ["new-releases-media"],
     enabled,
-    staleTime: 30 * 60 * 1000,
+    staleTime: 6 * 60 * 60 * 1000,
     queryFn: async () => {
       const { data, error } = await supabase.functions.invoke("new-releases-media", {
         body: {},

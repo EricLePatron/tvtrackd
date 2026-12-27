@@ -9,14 +9,17 @@ import { useFollowedKeys } from "@/hooks/use-followed-keys";
 import { useQuickFollow } from "@/hooks/use-quick-follow";
 import { usePersonCredits, fetchPersonCredits } from "@/hooks/use-person-credits";
 import { DiscoveryGrid, trendingKey, type TrendingItem } from "@/components/home/discovery-grid";
-import { retry } from "@/lib/retry";
+import { retry, isRetryableError } from "@/lib/retry";
 
 export const Route = createFileRoute("/_public/person/$personId")({
   component: PersonScreen,
   // `retry` restaure le filet perdu par le passage en `loader` (react-query
   // retentait automatiquement 3 fois un `useQuery` en échec, un `loader` ne
   // le fait pas nativement) — cf. QA P0-1, majeur #3.
-  loader: async ({ params }) => retry(() => fetchPersonCredits(params.personId)),
+  // Réutilisé 10 min : pas de rejeu du loader en navigation retour.
+  staleTime: 10 * 60 * 1000,
+  loader: async ({ params }) =>
+    retry(() => fetchPersonCredits(params.personId), 1, 300, isRetryableError),
   head: ({ params, loaderData }) => {
     const canonicalUrl = `${SITE_URL}/person/${params.personId}`;
     const person = loaderData?.person;

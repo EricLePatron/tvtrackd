@@ -1,4 +1,13 @@
 User-agent: *
 Allow: /
+# Pages sans valeur SEO (formulaire de connexion, espace connecté).
+Disallow: /auth
+Disallow: /library
+Disallow: /profile
+Disallow: /import
+Disallow: /import-run
+Disallow: /admin
+# Ignoré par Google ; respecté par Bing, Yandex, Applebot et la plupart des crawlers.
+Crawl-delay: 10
 
 Sitemap: https://tvtrackd.com/sitemap.xml

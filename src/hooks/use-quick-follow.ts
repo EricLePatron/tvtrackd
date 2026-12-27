@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { followShow } from "@/lib/follow-show";
+import { fetchShowRow } from "@/lib/show-details";
 import type { TrendingItem } from "@/components/home/discovery-grid";
 
 /**
@@ -27,11 +28,7 @@ export function useQuickFollow(userId: string | undefined) {
   return useMutation({
     mutationFn: async (item: TrendingItem) => {
       if (!userId) throw new Error("no user");
-      const { data, error } = await supabase.functions.invoke("get-show-details", {
-        body: { tmdb_id: item.tmdb_id, media_type: item.media_type },
-      });
-      if (error) throw error;
-      const show = (data as { show: { id: number } }).show;
+      const show = await fetchShowRow(item.tmdb_id, item.media_type);
 
       const { data: existing } = await supabase
         .from("user_shows")

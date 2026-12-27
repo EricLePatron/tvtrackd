@@ -17,7 +17,6 @@ const STATIC_ENTRIES: SitemapEntry[] = [
   { path: "/alternative-tv-time", changefreq: "weekly", priority: "0.9" },
   { path: "/search", changefreq: "weekly", priority: "0.8" },
   { path: "/calendar", changefreq: "daily", priority: "0.8" },
-  { path: "/auth", changefreq: "monthly", priority: "0.5" },
   { path: "/legal/mentions-legales", changefreq: "yearly", priority: "0.3" },
   { path: "/legal/confidentialite", changefreq: "yearly", priority: "0.3" },
   { path: "/legal/cgu", changefreq: "yearly", priority: "0.3" },

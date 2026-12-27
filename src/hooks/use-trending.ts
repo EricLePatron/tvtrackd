@@ -7,7 +7,7 @@ export function useTrending(enabled: boolean = true) {
   return useQuery({
     queryKey: ["trending-media"],
     enabled,
-    staleTime: 30 * 60 * 1000,
+    staleTime: 6 * 60 * 60 * 1000,
     queryFn: async () => {
       const { data, error } = await supabase.functions.invoke("trending-media", {
         body: {},

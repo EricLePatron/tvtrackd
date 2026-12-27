@@ -5,6 +5,9 @@
   "compatibility_date": "2026-10-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
+  // Identifiant de version du Worker, utilisé comme préfixe de clé du cache
+  // HTML (src/server.ts) : chaque déploiement invalide le cache de pages.
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
   // Variables publiques (runtime). Les secrets (SUPABASE_SERVICE_ROLE_KEY,
   // NOTION_API_KEY) se posent via `wrangler secret put`, jamais ici.
   "vars": {

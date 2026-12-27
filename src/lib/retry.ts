@@ -8,14 +8,32 @@
  * minimal : pas de jitter, pas de backoff exponentiel, pas de configuration
  * par erreur — juste de quoi retrouver la résilience perdue.
  */
-export async function retry<T>(fn: () => Promise<T>, attempts = 2, baseDelayMs = 300): Promise<T> {
+/**
+ * Une erreur 4xx (dont 402 quota et 429 rate limit) ne se règle pas en
+ * réessayant : rejouer ne ferait que consommer des invocations d'edge
+ * functions pour rien. Lit le statut sur `err.context.status` (FunctionsHttpError
+ * de supabase-js) ou `err.status`.
+ */
+export function isRetryableError(err: unknown): boolean {
+  const e = err as { status?: unknown; context?: { status?: unknown } } | null;
+  const status = typeof e?.context?.status === "number" ? e.context.status : e?.status;
+  if (typeof status === "number" && status >= 400 && status < 500) return false;
+  return true;
+}
+
+export async function retry<T>(
+  fn: () => Promise<T>,
+  attempts = 2,
+  baseDelayMs = 300,
+  shouldRetry: (err: unknown) => boolean = () => true,
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= attempts; attempt++) {
     try {
       return await fn();
     } catch (err) {
       lastError = err;
-      if (attempt === attempts) break;
+      if (attempt === attempts || !shouldRetry(err)) break;
       await new Promise((resolve) => setTimeout(resolve, baseDelayMs * (attempt + 1)));
     }
   }

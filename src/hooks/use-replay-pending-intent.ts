@@ -5,11 +5,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
 import { takePendingIntent } from "@/lib/client-storage";
 import { followShow } from "@/lib/follow-show";
-
-type ShowDetailsResponse = {
-  show: { id: number };
-  episodes: { id: number; season_number: number; episode_number: number }[];
-};
+import { fetchShowDetails } from "@/lib/show-details";
 
 /**
  * Replays the action captured by `useAuthGate` (see
@@ -36,11 +32,7 @@ export function useReplayPendingIntent() {
 
     (async () => {
       try {
-        const { data, error } = await supabase.functions.invoke("get-show-details", {
-          body: { tmdb_id: intent.tmdbId, media_type: intent.mediaType },
-        });
-        if (error) throw error;
-        const { show, episodes } = data as ShowDetailsResponse;
+        const { show, episodes } = await fetchShowDetails(intent.tmdbId, intent.mediaType);
 
         if (intent.kind === "follow") {
           const { data: existing } = await supabase
