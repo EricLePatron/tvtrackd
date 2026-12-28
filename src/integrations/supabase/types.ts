@@ -352,6 +352,17 @@ export type Database = {
         }
         Returns: undefined
       }
+      sitemap_followed_shows: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          tmdb_id: number
+          media_type: string
+          cached_at: string
+          has_overview: boolean
+          has_providers: boolean
+          has_seasons: boolean
+        }[]
+      }
       compute_my_show_status: { Args: { p_show_id: number }; Returns: string }
       compute_show_status: {
         Args: { p_show_id: number; p_user_id: string }

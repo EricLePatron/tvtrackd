@@ -178,6 +178,62 @@ publiques pour les visiteurs anonymes. Politique dans `src/lib/edge-cache.ts` (t
   `/auth`, `/library`, `/profile`, `/import`, `/import-run`, `/admin`. Ne jamais y bloquer `/show`,
   `/person`, `/calendar` ni le sitemap.
 
+### Hygiène du cache TMDb (base de données)
+
+Les tables `shows` / `seasons` / `episodes` sont un cache TMDb. Des crawlers l'avaient fait grossir
+jusqu'à 362 592 séries / 3,66 M d'épisodes (1,1 Go pour une limite gratuite de 0,5 Go) ; nettoyé à la
+main à 56 séries. La migration `supabase/migrations/20261228090000_show_cache_hygiene.sql` empêche la
+recroissance :
+
+- **Sitemap** : `public.sitemap_followed_shows()` (SECURITY DEFINER, ne renvoie que des métadonnées de
+  titres TMDb, jamais de donnée utilisateur) ne liste que les titres suivis par **au moins 3
+  utilisateurs distincts** (constante `v_min_followers` dans la fonction). Tant que personne n'atteint
+  ce seuil, le sitemap ne contient que les pages statiques : c'est voulu (confidentialité + fin de la
+  boucle « un bot visite une fiche -> elle entre au sitemap »).
+- **Purge hebdomadaire** (`pg_cron`, dimanche 03:00 UTC) : `private.purge_orphan_show_cache()` supprime
+  par lots (episodes -> seasons -> shows) les séries dont `cached_at` a plus de 14 jours **et** qui ne
+  sont ni dans `user_shows`, ni dans `show_ratings`, ni liées à un `watch_status`. Le job tourne dans
+  Postgres : aucune edge function invoquée.
+- **Index** `watch_status(episode_id)` et `user_shows(show_id)` : sans eux, les cascades et la purge
+  sont extrêmement lentes (les uniques existants commencent par `user_id`).
+
+**Application manuelle** (SQL Editor, l'intégration GitHub « Deploy to production » reste désactivée).
+Coller les blocs A, B, C, D de la migration un par un, dans cet ordre, puis déployer le front **après**
+le bloc B (sinon le sitemap perd ses fiches : la route attrape l'erreur et sert les pages statiques).
+Avant le bloc A : `select indexname, indexdef from pg_indexes where tablename in ('watch_status','user_shows');`
+pour éviter un doublon si des index équivalents ont été créés à la main.
+
+Vérifications :
+
+```sql
+-- Après A : les deux index existent
+select indexname from pg_indexes where indexname in ('watch_status_episode_id_idx','user_shows_show_id_idx');
+-- Après B : vide tant qu'aucun titre n'est suivi par 3 utilisateurs distincts
+select * from public.sitemap_followed_shows();
+-- Test à blanc de la purge (ne supprime rien) : nombre de séries qui seraient supprimées
+select count(*) from public.shows s
+where s.cached_at < now() - interval '14 days'
+  and not exists (select 1 from public.user_shows us where us.show_id = s.id)
+  and not exists (select 1 from public.show_ratings sr where sr.show_id = s.id)
+  and not exists (select 1 from public.episodes e join public.watch_status ws on ws.episode_id = e.id where e.show_id = s.id);
+-- Séries protégées (doit rester intact après purge)
+select (select count(*) from public.user_shows) as user_shows,
+       (select count(*) from public.watch_status) as watch_status,
+       (select count(*) from public.show_ratings) as show_ratings;
+-- Purge manuelle d'un lot (borné) ; relancer tant que le résultat > 0
+select private.purge_orphan_show_cache(interval '14 days', 200, 1);
+-- Après D : le job est planifié, puis historique des exécutions
+select jobname, schedule, command from cron.job where jobname = 'purge-orphan-show-cache';
+select status, return_message, start_time from cron.job_run_details order by start_time desc limit 5;
+-- Suivi mensuel de la taille
+select pg_size_pretty(pg_database_size(current_database())), (select count(*) from public.shows);
+```
+
+Point en suite : `get-show-details` (`verify_jwt = false`) écrit encore en base pour tout appelant ayant
+la clé anon publique (navigateur avec JS, ou appel direct à l'API). La purge hebdomadaire plafonne la
+croissance ; l'authentification de l'écriture (ou ne pas écrire les épisodes pour un visiteur anonyme)
+reste à évaluer, une fois le quota d'invocations rétabli (modification d'edge function = redéploiement).
+
 ## Points de vigilance
 
 - **Build sans `.env` = site cassé en prod.** Sans les `VITE_*`, le SSR répond 200 mais le client
