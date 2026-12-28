@@ -1,11 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
 
-// PostgREST caps a `select` response at this many rows unless paginated via
-// `.range()` (Supabase project default `db-max-rows`) — pagination below is
-// there so the sitemap never silently truncates once `shows`/`seasons` grow
-// past a single page, not just for the volumes seen at launch.
-const PAGE_SIZE = 1000;
-
 // Pas un plafond dur (un sitemap XML classique supporte jusqu'à 50 000 URLs)
 // — juste un garde-fou de log pour être prévenu bien avant d'approcher cette
 // limite, plutôt que de la découvrir le jour où Google refuse le fichier.
@@ -19,85 +13,41 @@ export type SitemapShow = {
   cached_at: string;
 };
 
-type ShowsRow = {
-  id: number;
+type SitemapRpcRow = {
   tmdb_id: number;
   media_type: string;
-  overview: string | null;
-  watch_providers: Record<string, unknown> | null;
   cached_at: string;
+  has_overview: boolean;
+  has_providers: boolean;
+  has_seasons: boolean;
 };
-
-function hasWatchProviders(watchProviders: Record<string, unknown> | null): boolean {
-  if (!watchProviders) return false;
-  return Object.keys(watchProviders).length > 0;
-}
 
 /**
  * T6 (thin content, cf. étude SEO §2) : une fiche n'est éligible au sitemap
- * que si elle porte au moins une des trois preuves de contenu réel — un
- * synopsis, une disponibilité streaming connue, ou (pour une série) au moins
- * une saison déjà en cache. Un simple squelette TMDb (titre + poster, rien
+ * que si elle porte au moins une des preuves de contenu réel — un synopsis,
+ * une disponibilité streaming connue, ou (pour une série) au moins une
+ * saison déjà en cache. Un simple squelette TMDb (titre + poster, rien
  * d'autre) ne mérite pas d'être soumis au crawl.
  */
 export function isEligibleForSitemap(
-  show: Pick<ShowsRow, "overview" | "watch_providers" | "media_type">,
-  hasSeasons: boolean,
+  show: Pick<SitemapRpcRow, "has_overview" | "has_providers" | "has_seasons" | "media_type">,
 ): boolean {
-  const hasOverview = !!show.overview && show.overview.trim().length > 0;
-  if (hasOverview || hasWatchProviders(show.watch_providers)) return true;
-  return show.media_type === "tv" && hasSeasons;
-}
-
-async function fetchAllShows(): Promise<ShowsRow[]> {
-  const rows: ShowsRow[] = [];
-  let from = 0;
-  for (;;) {
-    const { data, error } = await supabase
-      .from("shows")
-      .select("id, tmdb_id, media_type, overview, watch_providers, cached_at")
-      .range(from, from + PAGE_SIZE - 1);
-    if (error) throw error;
-    if (!data || data.length === 0) break;
-    rows.push(...(data as ShowsRow[]));
-    if (data.length < PAGE_SIZE) break;
-    from += PAGE_SIZE;
-  }
-  return rows;
-}
-
-/** Tous les `show_id` ayant au moins une saison en cache — paginé sur
- * `seasons` en entier (pas de filtrage par lot de `show_id` : plus simple et
- * tout aussi correct, `seasons` reste une table légère, id + 2 entiers). */
-async function fetchShowIdsWithSeasons(): Promise<Set<number>> {
-  const ids = new Set<number>();
-  let from = 0;
-  for (;;) {
-    const { data, error } = await supabase
-      .from("seasons")
-      .select("show_id")
-      .range(from, from + PAGE_SIZE - 1);
-    if (error) throw error;
-    if (!data || data.length === 0) break;
-    (data as { show_id: number }[]).forEach((r) => ids.add(r.show_id));
-    if (data.length < PAGE_SIZE) break;
-    from += PAGE_SIZE;
-  }
-  return ids;
+  if (show.has_overview || show.has_providers) return true;
+  return show.media_type === "tv" && show.has_seasons;
 }
 
 /**
- * Lecture directe (clé anon, RLS `shows_public_read`/`seasons_public_read` —
- * déjà en lecture publique, cf. migration initiale) — pas de service role
- * nécessaire ni disponible côté serveur Nitro/TanStack Start.
+ * Fiches listées au sitemap : uniquement celles suivies par un nombre
+ * minimal d'utilisateurs distincts (seuil dans la fonction SQL
+ * `sitemap_followed_shows`, SECURITY DEFINER — `user_shows` est sous RLS).
+ * Ce qui n'est suivi par personne n'est plus exposé aux crawlers : cela
+ * coupe la boucle « un bot visite une fiche -> elle entre au sitemap ».
  */
 export async function fetchSitemapShows(): Promise<SitemapShow[]> {
-  const [shows, showIdsWithSeasons] = await Promise.all([
-    fetchAllShows(),
-    fetchShowIdsWithSeasons(),
-  ]);
+  const { data, error } = await supabase.rpc("sitemap_followed_shows");
+  if (error) throw error;
 
-  const eligible = shows.filter((s) => isEligibleForSitemap(s, showIdsWithSeasons.has(s.id)));
+  const eligible = ((data ?? []) as SitemapRpcRow[]).filter(isEligibleForSitemap);
 
   if (eligible.length > SITEMAP_ELIGIBLE_WARN_THRESHOLD) {
     console.warn(
